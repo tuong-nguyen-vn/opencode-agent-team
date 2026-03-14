@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { tool } from "@opencode-ai/plugin";
 import type { TeamConfig, InboxMessage } from "../types";
-import { teamDir, exists, readJson, writeJsonAtomic, ensureDir, withLock } from "../utils";
+import { teamDir, exists, readJson, writeJsonAtomic, ensureDir, withTeamLock } from "../utils";
 import { readInbox, appendToInbox } from "../messages";
 
 export function createMessageTools(directory: string) {
@@ -38,7 +38,6 @@ export function createMessageTools(directory: string) {
         const sender = args.from || "team-lead";
         const inboxesDir = join(dir, "inboxes");
         await ensureDir(inboxesDir);
-        const inboxesLockPath = join(inboxesDir, ".lock");
 
         const message: InboxMessage = {
           from: sender,
@@ -53,7 +52,7 @@ export function createMessageTools(directory: string) {
         if (args.type === "broadcast") {
           const recipients: string[] = [];
 
-          return withLock(inboxesLockPath, async () => {
+          return withTeamLock(directory, args.teamName, async () => {
             for (const member of config.members) {
               if (member.name === sender) continue;
               const inboxPath = join(inboxesDir, `${member.name}.json`);
@@ -78,7 +77,7 @@ export function createMessageTools(directory: string) {
             return `Error: Recipient "${args.recipient}" not found in team "${args.teamName}"`;
           }
 
-          return withLock(inboxesLockPath, async () => {
+          return withTeamLock(directory, args.teamName, async () => {
             const inboxPath = join(inboxesDir, `${member.name}.json`);
             await appendToInbox(inboxPath, message);
             return JSON.stringify({ sent: true, recipients: [member.name] }, null, 2);
@@ -114,27 +113,40 @@ export function createMessageTools(directory: string) {
           : args.agent;
 
         const inboxPath = join(dir, "inboxes", `${agentName}.json`);
+
+        if (args.markRead) {
+          // markRead is a write operation — must use team lock
+          return withTeamLock(directory, args.teamName, async () => {
+            const allMessages = await readInbox(inboxPath);
+            const sinceDate = args.since ? new Date(args.since) : null;
+
+            let changed = false;
+            for (const m of allMessages) {
+              if (sinceDate && new Date(m.timestamp) <= sinceDate) continue;
+              if (!m.read) {
+                m.read = true;
+                changed = true;
+              }
+            }
+            if (changed) {
+              await writeJsonAtomic(inboxPath, allMessages);
+            }
+
+            let filtered = allMessages;
+            if (sinceDate) {
+              filtered = allMessages.filter((m) => new Date(m.timestamp) > sinceDate);
+            }
+            filtered.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+            return filtered.length > 0 ? JSON.stringify(filtered, null, 2) : "No messages found";
+          });
+        }
+
+        // Read-only — no lock needed
         let messages = await readInbox(inboxPath);
 
         if (args.since) {
           const sinceDate = new Date(args.since);
           messages = messages.filter((m) => new Date(m.timestamp) > sinceDate);
-        }
-
-        if (args.markRead && messages.length > 0) {
-          const allMessages = await readInbox(inboxPath);
-          const sinceDate = args.since ? new Date(args.since) : null;
-          let changed = false;
-          for (const m of allMessages) {
-            if (sinceDate && new Date(m.timestamp) <= sinceDate) continue;
-            if (!m.read) {
-              m.read = true;
-              changed = true;
-            }
-          }
-          if (changed) {
-            await writeJsonAtomic(inboxPath, allMessages);
-          }
         }
 
         messages.sort((a, b) => a.timestamp.localeCompare(b.timestamp));

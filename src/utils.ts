@@ -1,12 +1,13 @@
-import { readdir, mkdir, rename, unlink, stat } from "node:fs/promises";
+import { readdir, mkdir, rename, unlink, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 
 export const TEAM_ROOT = ".team";
 const SAFE_NAME = /^[a-z0-9-]+$/;
 
-const LOCK_TIMEOUT_MS = 10_000;
-const LOCK_RETRY_MS = 50;
-const LOCK_MAX_RETRIES = 100;
+const LOCK_STALE_MS = 30_000;
+const LOCK_RETRY_MIN_MS = 25;
+const LOCK_RETRY_MAX_MS = 100;
+const LOCK_ACQUIRE_TIMEOUT_MS = 10_000;
 
 export function validateName(name: string, label: string): void {
   if (!SAFE_NAME.test(name)) {
@@ -29,7 +30,7 @@ export async function exists(path: string): Promise<boolean> {
 }
 
 export async function writeJsonAtomic(path: string, data: unknown): Promise<void> {
-  const tmp = path + ".tmp";
+  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
   await Bun.write(tmp, JSON.stringify(data, null, 2));
   await rename(tmp, path);
 }
@@ -54,32 +55,57 @@ export async function ensureDir(path: string): Promise<void> {
   await mkdir(path, { recursive: true });
 }
 
-export async function withLock<T>(lockPath: string, fn: () => Promise<T>): Promise<T> {
-  let acquired = false;
-  for (let i = 0; i < LOCK_MAX_RETRIES; i++) {
-    if (await exists(lockPath)) {
-      const content = await Bun.file(lockPath).text().catch(() => "0");
-      const lockTime = parseInt(content, 10) || 0;
-      if (Date.now() - lockTime > LOCK_TIMEOUT_MS) {
-        await Bun.write(lockPath, Date.now().toString());
-        acquired = true;
-        break;
-      }
-      await Bun.sleep(LOCK_RETRY_MS);
-    } else {
-      await Bun.write(lockPath, Date.now().toString());
-      acquired = true;
-      break;
-    }
-  }
+function jitter(min: number, max: number): number {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
 
-  if (!acquired) {
-    throw new Error(`Failed to acquire lock: ${lockPath} (timed out after ${LOCK_MAX_RETRIES * LOCK_RETRY_MS}ms)`);
-  }
-
+async function isLockStale(lockDir: string, staleMs: number): Promise<boolean> {
   try {
-    return await fn();
-  } finally {
-    await unlink(lockPath).catch(() => {});
+    const s = await stat(lockDir);
+    return Date.now() - s.mtimeMs > staleMs;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Atomic mkdir-based lock. Uses mkdir() which is atomic on POSIX.
+ * One lock per team at `.team/.locks/<teamName>.lock/`.
+ */
+export async function withTeamLock<T>(
+  base: string,
+  teamName: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const locksRoot = join(base, TEAM_ROOT, ".locks");
+  const lockDir = join(locksRoot, `${teamName}.lock`);
+
+  await mkdir(locksRoot, { recursive: true });
+
+  const startedAt = Date.now();
+
+  while (true) {
+    try {
+      await mkdir(lockDir);
+
+      try {
+        return await fn();
+      } finally {
+        await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+      }
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+
+      if (await isLockStale(lockDir, LOCK_STALE_MS)) {
+        await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+        continue;
+      }
+
+      if (Date.now() - startedAt > LOCK_ACQUIRE_TIMEOUT_MS) {
+        throw new Error(`Timed out acquiring team lock for "${teamName}"`);
+      }
+
+      await Bun.sleep(jitter(LOCK_RETRY_MIN_MS, LOCK_RETRY_MAX_MS));
+    }
   }
 }

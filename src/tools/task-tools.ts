@@ -2,11 +2,11 @@ import { join } from "node:path";
 import { unlink } from "node:fs/promises";
 import { tool } from "@opencode-ai/plugin";
 import type { Task, TaskStatus } from "../types";
-import { teamDir, exists, readJson, writeJsonAtomic, ensureDir, withLock } from "../utils";
+import { teamDir, exists, readJson, writeJsonAtomic, ensureDir, withTeamLock } from "../utils";
 import { taskFilePath, nextTaskId, loadAllTasks, hasCycle, hasCycleViaBlocks, unblockDependents } from "../tasks";
+import { reserveFiles, releaseByTask } from "../reservations";
 
 function parseStringArray(raw: string, label: string): string[] | string {
-  // Accept comma-separated format: "1,2,3" or "1, 2, 3"
   if (!raw.trimStart().startsWith("[")) {
     return raw.split(",").map((s) => s.trim()).filter(Boolean);
   }
@@ -40,7 +40,7 @@ export function createTaskTools(directory: string) {
           .string()
           .optional()
           .describe('JSON array of task IDs that block this task, e.g. ["1"]'),
-        metadata: tool.schema.string().optional().describe("JSON object of arbitrary metadata"),
+        metadata: tool.schema.string().optional().describe("JSON object of arbitrary metadata (use fileScope key for file reservation: {\"fileScope\": {\"files\": [...], \"globs\": [...]}})"),
       },
       async execute(args) {
         const dir = teamDir(directory, args.teamName);
@@ -50,9 +50,8 @@ export function createTaskTools(directory: string) {
 
         const tasksDir = join(dir, "tasks");
         await ensureDir(tasksDir);
-        const tasksLockPath = join(tasksDir, ".lock");
 
-        return withLock(tasksLockPath, async () => {
+        return withTeamLock(directory, args.teamName, async () => {
           let addBlocks: string[] = [];
           let addBlockedBy: string[] = [];
           let metadata: Record<string, unknown> | undefined;
@@ -85,7 +84,6 @@ export function createTaskTools(directory: string) {
             if (!taskMap.has(bid)) return `Error: Blocked task "${bid}" not found`;
           }
 
-          // Generate ID after validation to prevent counter drift on errors
           const id = await nextTaskId(tasksDir);
 
           if (addBlockedBy.length > 0 && hasCycle(id, addBlockedBy, taskMap)) {
@@ -134,7 +132,7 @@ export function createTaskTools(directory: string) {
 
     task_update: tool({
       description:
-        "Update task fields, manage dependencies, auto-unblock. Status transitions: pending→in_progress, in_progress→completed. On completion: auto-unblocks dependents. Returns {task, unblocked[]}.",
+        "Update task fields, manage dependencies, auto-unblock. Status transitions: pending→in_progress, in_progress→completed. On in_progress with fileScope metadata: auto-reserves files. On completed: auto-releases. Returns {task, unblocked[]}.",
       args: {
         teamName: tool.schema.string().describe("Team name"),
         taskId: tool.schema.string().describe("Task ID (integer string)"),
@@ -165,10 +163,7 @@ export function createTaskTools(directory: string) {
           return `Error: Team "${args.teamName}" not found`;
         }
 
-        const tasksDir = join(dir, "tasks");
-        const tasksLockPath = join(tasksDir, ".lock");
-
-        return withLock(tasksLockPath, async () => {
+        return withTeamLock(directory, args.teamName, async () => {
           const tPath = taskFilePath(directory, args.teamName, args.taskId);
           if (!(await exists(tPath))) {
             return `Error: Task "${args.taskId}" not found in team "${args.teamName}"`;
@@ -187,10 +182,7 @@ export function createTaskTools(directory: string) {
               return `Error: Invalid transition ${task.status} → ${args.status}`;
             }
 
-            if (
-              args.status === "in_progress" &&
-              task.blockedBy.length > 0
-            ) {
+            if (args.status === "in_progress" && task.blockedBy.length > 0) {
               const activeBlockers: string[] = [];
               for (const bid of task.blockedBy) {
                 const blockerPath = taskFilePath(directory, args.teamName, bid);
@@ -203,6 +195,31 @@ export function createTaskTools(directory: string) {
               }
               if (activeBlockers.length > 0) {
                 return `Error: Cannot start task with unresolved blockers: ${activeBlockers.join(", ")}`;
+              }
+            }
+
+            // Auto file reservation on in_progress
+            if (args.status === "in_progress") {
+              const fileScope = task.metadata?.fileScope as { files?: string[]; globs?: string[] } | undefined;
+              if (fileScope) {
+                const agentId = args.owner || task.owner || "unknown";
+                const reserveResult = await reserveFiles(directory, args.teamName, {
+                  agentId,
+                  taskId: task.id,
+                  files: fileScope.files,
+                  globs: fileScope.globs,
+                });
+                if (!reserveResult.ok) {
+                  return `Error: Cannot start task — file reservation conflict: ${JSON.stringify(reserveResult.conflicts)}`;
+                }
+              }
+            }
+
+            // Auto release on completed
+            if (args.status === "completed") {
+              const agentId = args.owner || task.owner;
+              if (agentId) {
+                await releaseByTask(directory, args.teamName, agentId, task.id);
               }
             }
 
@@ -288,7 +305,7 @@ export function createTaskTools(directory: string) {
 
     task_delete: tool({
       description:
-        "Delete a task and clean up all bidirectional dependency links. Removes this task from blocks[] and blockedBy[] of all related tasks.",
+        "Delete a task and clean up all bidirectional dependency links. Removes this task from blocks[] and blockedBy[] of all related tasks. Auto-releases file reservations.",
       args: {
         teamName: tool.schema.string().describe("Team name"),
         taskId: tool.schema.string().describe("Task ID to delete"),
@@ -299,10 +316,7 @@ export function createTaskTools(directory: string) {
           return `Error: Team "${args.teamName}" not found`;
         }
 
-        const tasksDir = join(dir, "tasks");
-        const tasksLockPath = join(tasksDir, ".lock");
-
-        return withLock(tasksLockPath, async () => {
+        return withTeamLock(directory, args.teamName, async () => {
           const tPath = taskFilePath(directory, args.teamName, args.taskId);
           if (!(await exists(tPath))) {
             return `Error: Task "${args.taskId}" not found in team "${args.teamName}"`;
@@ -310,7 +324,11 @@ export function createTaskTools(directory: string) {
 
           const task = await readJson<Task>(tPath);
 
-          // Clean up: remove this task from blocks[] of tasks that block it
+          // Auto release file reservations
+          if (task.owner) {
+            await releaseByTask(directory, args.teamName, task.owner, task.id);
+          }
+
           for (const blockerId of task.blockedBy) {
             const blockerPath = taskFilePath(directory, args.teamName, blockerId);
             if (await exists(blockerPath)) {
@@ -320,7 +338,6 @@ export function createTaskTools(directory: string) {
             }
           }
 
-          // Clean up: remove this task from blockedBy[] of tasks it blocks
           for (const blockedId of task.blocks) {
             const blockedPath = taskFilePath(directory, args.teamName, blockedId);
             if (await exists(blockedPath)) {
