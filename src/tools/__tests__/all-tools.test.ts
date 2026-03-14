@@ -722,3 +722,173 @@ describe("edge cases", () => {
     expect(r2).toContain("Error");
   });
 });
+
+// ─── Circular Dependency via addBlocks ──────────────────────────────
+describe("circular dependency detection", () => {
+  test("detects cycle via addBlocks on task_create", async () => {
+    await createTeam();
+    // A → B → C (A blocks B, B blocks C)
+    await createTask("alpha", "A");
+    await createTask("alpha", "B", { addBlockedBy: '["1"]' });
+    await createTask("alpha", "C", { addBlockedBy: '["2"]' });
+
+    // Try to create D: blockedBy C, blocks A → cycle: A→B→C→D→A
+    const result = await taskTools.task_create.execute(
+      {
+        teamName: "alpha",
+        subject: "D",
+        description: "cycle",
+        addBlockedBy: '["3"]',
+        addBlocks: '["1"]',
+      },
+      ctx,
+    );
+    expect(result).toContain("Error");
+    expect(result).toContain("Circular dependency");
+  });
+
+  test("detects cycle via addBlocks alone on task_create", async () => {
+    await createTeam();
+    // A blockedBy B
+    await createTask("alpha", "A");
+    await createTask("alpha", "B", { addBlocks: '["1"]' });
+
+    // Try to create C: blocks B → C blocks B, B blocks A... but no cycle yet
+    // Try: C blocks B, C blockedBy A → cycle: A←B←C←A
+    const result = await taskTools.task_create.execute(
+      {
+        teamName: "alpha",
+        subject: "C",
+        description: "cycle",
+        addBlockedBy: '["1"]',
+        addBlocks: '["2"]',
+      },
+      ctx,
+    );
+    expect(result).toContain("Error");
+    expect(result).toContain("Circular dependency");
+  });
+
+  test("detects cycle via addBlocks on task_update", async () => {
+    await createTeam();
+    // A → B → C
+    await createTask("alpha", "A");
+    await createTask("alpha", "B", { addBlockedBy: '["1"]' });
+    await createTask("alpha", "C", { addBlockedBy: '["2"]' });
+
+    // Try to make C block A → cycle: A→B→C→A
+    const result = await taskTools.task_update.execute(
+      { teamName: "alpha", taskId: "3", addBlocks: '["1"]' },
+      ctx,
+    );
+    expect(result).toContain("Error");
+    expect(result).toContain("Circular dependency");
+  });
+
+  test("detects cycle via addBlockedBy on task_update", async () => {
+    await createTeam();
+    // A → B → C
+    await createTask("alpha", "A");
+    await createTask("alpha", "B", { addBlockedBy: '["1"]' });
+    await createTask("alpha", "C", { addBlockedBy: '["2"]' });
+
+    // Try to make A blockedBy C → cycle: A→B→C→A
+    const result = await taskTools.task_update.execute(
+      { teamName: "alpha", taskId: "1", addBlockedBy: '["3"]' },
+      ctx,
+    );
+    expect(result).toContain("Error");
+    expect(result).toContain("Circular dependency");
+  });
+
+  test("allows valid non-cyclic addBlocks", async () => {
+    await createTeam();
+    await createTask("alpha", "A");
+    await createTask("alpha", "B");
+    // C blocks A — no cycle since A doesn't depend on C
+    const t3 = await createTask("alpha", "C", { addBlocks: '["1"]' });
+    expect(t3.blocks).toEqual(["1"]);
+  });
+});
+
+// ─── Task Delete ────────────────────────────────────────────────────
+describe("task_delete", () => {
+  test("deletes a task", async () => {
+    await createTeam();
+    await createTask("alpha", "A");
+    const result = await taskTools.task_delete.execute(
+      { teamName: "alpha", taskId: "1" },
+      ctx,
+    );
+    expect(result).toContain("deleted");
+
+    const get = await taskTools.task_get.execute(
+      { teamName: "alpha", taskId: "1" },
+      ctx,
+    );
+    expect(get).toContain("Error");
+  });
+
+  test("cleans up bidirectional links on delete", async () => {
+    await createTeam();
+    await createTask("alpha", "A");
+    await createTask("alpha", "B", { addBlockedBy: '["1"]' });
+    await createTask("alpha", "C", { addBlockedBy: '["2"]' });
+
+    // Delete B — should remove B from A.blocks and C.blockedBy
+    await taskTools.task_delete.execute(
+      { teamName: "alpha", taskId: "2" },
+      ctx,
+    );
+
+    const a = parse(
+      await taskTools.task_get.execute(
+        { teamName: "alpha", taskId: "1" },
+        ctx,
+      ),
+    );
+    expect(a.blocks).toEqual([]);
+
+    const c = parse(
+      await taskTools.task_get.execute(
+        { teamName: "alpha", taskId: "3" },
+        ctx,
+      ),
+    );
+    expect(c.blockedBy).toEqual([]);
+  });
+
+  test("errors for non-existent task", async () => {
+    await createTeam();
+    const result = await taskTools.task_delete.execute(
+      { teamName: "alpha", taskId: "999" },
+      ctx,
+    );
+    expect(result).toContain("Error");
+  });
+
+  test("errors for non-existent team", async () => {
+    const result = await taskTools.task_delete.execute(
+      { teamName: "nope", taskId: "1" },
+      ctx,
+    );
+    expect(result).toContain("Error");
+  });
+
+  test("task count updates after delete", async () => {
+    await createTeam();
+    await createTask("alpha", "A");
+    await createTask("alpha", "B");
+
+    await taskTools.task_delete.execute(
+      { teamName: "alpha", taskId: "1" },
+      ctx,
+    );
+
+    const tasks = parse(
+      await taskTools.task_list.execute({ teamName: "alpha" }, ctx),
+    );
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0].id).toBe("2");
+  });
+});

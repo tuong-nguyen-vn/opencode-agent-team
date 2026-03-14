@@ -1,8 +1,9 @@
 import { join } from "node:path";
+import { unlink } from "node:fs/promises";
 import { tool } from "@opencode-ai/plugin";
 import type { Task, TaskStatus } from "../types";
 import { teamDir, exists, readJson, writeJsonAtomic, ensureDir, withLock } from "../utils";
-import { taskFilePath, nextTaskId, loadAllTasks, hasCycle, unblockDependents } from "../tasks";
+import { taskFilePath, nextTaskId, loadAllTasks, hasCycle, hasCycleViaBlocks, unblockDependents } from "../tasks";
 
 function parseStringArray(raw: string, label: string): string[] | string {
   // Accept comma-separated format: "1,2,3" or "1, 2, 3"
@@ -88,6 +89,10 @@ export function createTaskTools(directory: string) {
           const id = await nextTaskId(tasksDir);
 
           if (addBlockedBy.length > 0 && hasCycle(id, addBlockedBy, taskMap)) {
+            return `Error: Circular dependency detected for task ${id}`;
+          }
+
+          if (addBlocks.length > 0 && hasCycleViaBlocks(id, addBlocks, addBlockedBy, taskMap)) {
             return `Error: Circular dependency detected for task ${id}`;
           }
 
@@ -222,6 +227,13 @@ export function createTaskTools(directory: string) {
           if (args.addBlocks) {
             const result = parseStringArray(args.addBlocks, "addBlocks");
             if (typeof result === "string") return result;
+
+            const allTasks = await loadAllTasks(directory, args.teamName);
+            const taskMap = new Map(allTasks.map((t) => [t.id, t]));
+            if (hasCycleViaBlocks(task.id, result, task.blockedBy, taskMap)) {
+              return `Error: Circular dependency detected — cannot add blocks`;
+            }
+
             for (const targetId of result) {
               if (!task.blocks.includes(targetId)) {
                 task.blocks.push(targetId);
@@ -240,6 +252,13 @@ export function createTaskTools(directory: string) {
           if (args.addBlockedBy) {
             const result = parseStringArray(args.addBlockedBy, "addBlockedBy");
             if (typeof result === "string") return result;
+
+            const allTasks = await loadAllTasks(directory, args.teamName);
+            const taskMap = new Map(allTasks.map((t) => [t.id, t]));
+            if (hasCycle(task.id, result, taskMap)) {
+              return `Error: Circular dependency detected — cannot add blockedBy`;
+            }
+
             for (const targetId of result) {
               if (!task.blockedBy.includes(targetId)) {
                 task.blockedBy.push(targetId);
@@ -263,6 +282,56 @@ export function createTaskTools(directory: string) {
           }
 
           return JSON.stringify({ task, unblocked }, null, 2);
+        });
+      },
+    }),
+
+    task_delete: tool({
+      description:
+        "Delete a task and clean up all bidirectional dependency links. Removes this task from blocks[] and blockedBy[] of all related tasks.",
+      args: {
+        teamName: tool.schema.string().describe("Team name"),
+        taskId: tool.schema.string().describe("Task ID to delete"),
+      },
+      async execute(args) {
+        const dir = teamDir(directory, args.teamName);
+        if (!(await exists(join(dir, "config.json")))) {
+          return `Error: Team "${args.teamName}" not found`;
+        }
+
+        const tasksDir = join(dir, "tasks");
+        const tasksLockPath = join(tasksDir, ".lock");
+
+        return withLock(tasksLockPath, async () => {
+          const tPath = taskFilePath(directory, args.teamName, args.taskId);
+          if (!(await exists(tPath))) {
+            return `Error: Task "${args.taskId}" not found in team "${args.teamName}"`;
+          }
+
+          const task = await readJson<Task>(tPath);
+
+          // Clean up: remove this task from blocks[] of tasks that block it
+          for (const blockerId of task.blockedBy) {
+            const blockerPath = taskFilePath(directory, args.teamName, blockerId);
+            if (await exists(blockerPath)) {
+              const blocker = await readJson<Task>(blockerPath);
+              blocker.blocks = blocker.blocks.filter((id) => id !== args.taskId);
+              await writeJsonAtomic(blockerPath, blocker);
+            }
+          }
+
+          // Clean up: remove this task from blockedBy[] of tasks it blocks
+          for (const blockedId of task.blocks) {
+            const blockedPath = taskFilePath(directory, args.teamName, blockedId);
+            if (await exists(blockedPath)) {
+              const blocked = await readJson<Task>(blockedPath);
+              blocked.blockedBy = blocked.blockedBy.filter((id) => id !== args.taskId);
+              await writeJsonAtomic(blockedPath, blocked);
+            }
+          }
+
+          await unlink(tPath);
+          return `Task "${args.taskId}" deleted and all dependency links cleaned up`;
         });
       },
     }),
