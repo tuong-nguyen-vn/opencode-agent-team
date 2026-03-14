@@ -48,8 +48,9 @@ export function createMessageTools(directory: string) {
           read: false,
         };
 
+        const config = await readJson<TeamConfig>(configPath);
+
         if (args.type === "broadcast") {
-          const config = await readJson<TeamConfig>(configPath);
           const recipients: string[] = [];
 
           return withLock(inboxesLockPath, async () => {
@@ -66,10 +67,21 @@ export function createMessageTools(directory: string) {
             return "Error: recipient is required for non-broadcast messages";
           }
 
+          // Normalize recipient to member.name (strip @team suffix)
+          const recipientName = args.recipient.includes("@")
+            ? args.recipient.split("@")[0]
+            : args.recipient;
+          const member = config.members.find(
+            (m) => m.name === recipientName || m.agentId === args.recipient,
+          );
+          if (!member) {
+            return `Error: Recipient "${args.recipient}" not found in team "${args.teamName}"`;
+          }
+
           return withLock(inboxesLockPath, async () => {
-            const inboxPath = join(inboxesDir, `${args.recipient}.json`);
+            const inboxPath = join(inboxesDir, `${member.name}.json`);
             await appendToInbox(inboxPath, message);
-            return JSON.stringify({ sent: true, recipients: [args.recipient] }, null, 2);
+            return JSON.stringify({ sent: true, recipients: [member.name] }, null, 2);
           });
         }
       },
@@ -96,7 +108,12 @@ export function createMessageTools(directory: string) {
           return `Error: Team "${args.teamName}" not found`;
         }
 
-        const inboxPath = join(dir, "inboxes", `${args.agent}.json`);
+        // Normalize agent name (strip @team suffix)
+        const agentName = args.agent.includes("@")
+          ? args.agent.split("@")[0]
+          : args.agent;
+
+        const inboxPath = join(dir, "inboxes", `${agentName}.json`);
         let messages = await readInbox(inboxPath);
 
         if (args.since) {

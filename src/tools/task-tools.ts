@@ -5,16 +5,20 @@ import { teamDir, exists, readJson, writeJsonAtomic, ensureDir, withLock } from 
 import { taskFilePath, nextTaskId, loadAllTasks, hasCycle, unblockDependents } from "../tasks";
 
 function parseStringArray(raw: string, label: string): string[] | string {
+  // Accept comma-separated format: "1,2,3" or "1, 2, 3"
+  if (!raw.trimStart().startsWith("[")) {
+    return raw.split(",").map((s) => s.trim()).filter(Boolean);
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return `Error: Invalid ${label} JSON`;
+    return `Error: Invalid ${label} — use comma-separated IDs (e.g. "1,2") or JSON array (e.g. ["1","2"])`;
   }
-  if (!Array.isArray(parsed) || !parsed.every((v) => typeof v === "string")) {
-    return `Error: ${label} must be a JSON array of strings, e.g. ["1","2"]`;
+  if (!Array.isArray(parsed) || !parsed.every((v) => typeof v === "string" || typeof v === "number")) {
+    return `Error: ${label} must be comma-separated IDs (e.g. "1,2") or a JSON array (e.g. ["1","2"])`;
   }
-  return parsed as string[];
+  return parsed.map((v) => String(v));
 }
 
 export function createTaskTools(directory: string) {
@@ -125,7 +129,7 @@ export function createTaskTools(directory: string) {
 
     task_update: tool({
       description:
-        "Update task fields, manage dependencies, auto-unblock. Status transitions: pending→in_progress, pending→completed, in_progress→completed. On completion: auto-unblocks dependents. Returns {task, unblocked[]}.",
+        "Update task fields, manage dependencies, auto-unblock. Status transitions: pending→in_progress, in_progress→completed. On completion: auto-unblocks dependents. Returns {task, unblocked[]}.",
       args: {
         teamName: tool.schema.string().describe("Team name"),
         taskId: tool.schema.string().describe("Task ID (integer string)"),
@@ -169,7 +173,7 @@ export function createTaskTools(directory: string) {
 
           if (args.status) {
             const validTransitions: Record<string, TaskStatus[]> = {
-              pending: ["in_progress", "completed"],
+              pending: ["in_progress"],
               in_progress: ["completed"],
               completed: [],
             };
