@@ -171,6 +171,25 @@ export function createTaskTools(directory: string) {
 
           const task = await readJson<Task>(tPath);
 
+          // Capture original owner before field updates — needed for reservation release
+          const originalOwner = task.owner;
+
+          // Apply field updates BEFORE status transition so fileScope is available
+          if (args.subject !== undefined) task.subject = args.subject;
+          if (args.description !== undefined) task.description = args.description;
+          if (args.activeForm !== undefined) task.activeForm = args.activeForm;
+          if (args.owner !== undefined) task.owner = args.owner;
+
+          if (args.metadata) {
+            let newMeta: Record<string, unknown>;
+            try {
+              newMeta = JSON.parse(args.metadata);
+            } catch {
+              return "Error: Invalid metadata JSON";
+            }
+            task.metadata = { ...task.metadata, ...newMeta };
+          }
+
           if (args.status) {
             const validTransitions: Record<string, TaskStatus[]> = {
               pending: ["in_progress"],
@@ -202,7 +221,7 @@ export function createTaskTools(directory: string) {
             if (args.status === "in_progress") {
               const fileScope = task.metadata?.fileScope as { files?: string[]; globs?: string[] } | undefined;
               if (fileScope) {
-                const agentId = args.owner || task.owner || "unknown";
+                const agentId = task.owner || "unknown";
                 const reserveResult = await reserveFiles(directory, args.teamName, {
                   agentId,
                   taskId: task.id,
@@ -215,30 +234,14 @@ export function createTaskTools(directory: string) {
               }
             }
 
-            // Auto release on completed
+            // Auto release on completed — always use original owner
             if (args.status === "completed") {
-              const agentId = args.owner || task.owner;
-              if (agentId) {
-                await releaseByTask(directory, args.teamName, agentId, task.id);
+              if (originalOwner) {
+                await releaseByTask(directory, args.teamName, originalOwner, task.id);
               }
             }
 
             task.status = args.status as TaskStatus;
-          }
-
-          if (args.subject !== undefined) task.subject = args.subject;
-          if (args.description !== undefined) task.description = args.description;
-          if (args.activeForm !== undefined) task.activeForm = args.activeForm;
-          if (args.owner !== undefined) task.owner = args.owner;
-
-          if (args.metadata) {
-            let newMeta: Record<string, unknown>;
-            try {
-              newMeta = JSON.parse(args.metadata);
-            } catch {
-              return "Error: Invalid metadata JSON";
-            }
-            task.metadata = { ...task.metadata, ...newMeta };
           }
 
           if (args.addBlocks) {
@@ -247,6 +250,11 @@ export function createTaskTools(directory: string) {
 
             const allTasks = await loadAllTasks(directory, args.teamName);
             const taskMap = new Map(allTasks.map((t) => [t.id, t]));
+
+            for (const targetId of result) {
+              if (!taskMap.has(targetId)) return `Error: Task "${targetId}" not found — cannot add to blocks`;
+            }
+
             if (hasCycleViaBlocks(task.id, result, task.blockedBy, taskMap)) {
               return `Error: Circular dependency detected — cannot add blocks`;
             }
@@ -256,12 +264,10 @@ export function createTaskTools(directory: string) {
                 task.blocks.push(targetId);
               }
               const targetPath = taskFilePath(directory, args.teamName, targetId);
-              if (await exists(targetPath)) {
-                const target = await readJson<Task>(targetPath);
-                if (!target.blockedBy.includes(task.id)) {
-                  target.blockedBy.push(task.id);
-                  await writeJsonAtomic(targetPath, target);
-                }
+              const target = await readJson<Task>(targetPath);
+              if (!target.blockedBy.includes(task.id)) {
+                target.blockedBy.push(task.id);
+                await writeJsonAtomic(targetPath, target);
               }
             }
           }
@@ -272,6 +278,11 @@ export function createTaskTools(directory: string) {
 
             const allTasks = await loadAllTasks(directory, args.teamName);
             const taskMap = new Map(allTasks.map((t) => [t.id, t]));
+
+            for (const targetId of result) {
+              if (!taskMap.has(targetId)) return `Error: Task "${targetId}" not found — cannot add to blockedBy`;
+            }
+
             if (hasCycle(task.id, result, taskMap)) {
               return `Error: Circular dependency detected — cannot add blockedBy`;
             }
@@ -281,12 +292,10 @@ export function createTaskTools(directory: string) {
                 task.blockedBy.push(targetId);
               }
               const targetPath = taskFilePath(directory, args.teamName, targetId);
-              if (await exists(targetPath)) {
-                const target = await readJson<Task>(targetPath);
-                if (!target.blocks.includes(task.id)) {
-                  target.blocks.push(task.id);
-                  await writeJsonAtomic(targetPath, target);
-                }
+              const target = await readJson<Task>(targetPath);
+              if (!target.blocks.includes(task.id)) {
+                target.blocks.push(task.id);
+                await writeJsonAtomic(targetPath, target);
               }
             }
           }

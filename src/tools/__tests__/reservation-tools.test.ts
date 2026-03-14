@@ -701,3 +701,92 @@ describe("task_update — file reservation integration", () => {
     expect(check.reserved).toBe(false);
   });
 });
+
+// ─── Bug fix: complete with wrong args.owner still releases (C) ─────
+describe("reservation release — owner mismatch fix", () => {
+  test("complete with different args.owner still releases reservation", async () => {
+    await createTeam();
+    await taskTools.task_create.execute(
+      {
+        teamName: "alpha",
+        subject: "Auth feature",
+        description: "implement auth",
+        metadata: JSON.stringify({
+          fileScope: { files: ["src/auth.ts"] },
+        }),
+      },
+      ctx,
+    );
+
+    // Start with worker-1 as owner
+    await taskTools.task_update.execute(
+      { teamName: "alpha", taskId: "1", status: "in_progress", owner: "worker-1" },
+      ctx,
+    );
+
+    // Verify reserved by worker-1
+    let check = parse(
+      await resvTools.file_check.execute(
+        { teamName: "alpha", path: "src/auth.ts" },
+        ctx,
+      ),
+    );
+    expect(check.reserved).toBe(true);
+    expect(check.holders[0].agentId).toBe("worker-1");
+
+    // Complete but pass a DIFFERENT owner in args — should still release worker-1's reservation
+    await taskTools.task_update.execute(
+      { teamName: "alpha", taskId: "1", status: "completed", owner: "worker-999" },
+      ctx,
+    );
+
+    // Must be released (using task.owner=worker-1, not args.owner=worker-999)
+    check = parse(
+      await resvTools.file_check.execute(
+        { teamName: "alpha", path: "src/auth.ts" },
+        ctx,
+      ),
+    );
+    expect(check.reserved).toBe(false);
+  });
+});
+
+// ─── Bug fix: status + metadata in same request auto-reserves (E1) ──
+describe("reservation — status + metadata in same request", () => {
+  test("in_progress + fileScope metadata in same call auto-reserves", async () => {
+    await createTeam();
+    // Create task WITHOUT fileScope
+    await taskTools.task_create.execute(
+      {
+        teamName: "alpha",
+        subject: "Feature X",
+        description: "some work",
+      },
+      ctx,
+    );
+
+    // Set status=in_progress AND metadata.fileScope in the SAME call
+    await taskTools.task_update.execute(
+      {
+        teamName: "alpha",
+        taskId: "1",
+        status: "in_progress",
+        owner: "worker-1",
+        metadata: JSON.stringify({
+          fileScope: { files: ["src/feature-x.ts"] },
+        }),
+      },
+      ctx,
+    );
+
+    // File should be reserved — metadata was merged BEFORE reservation check
+    const check = parse(
+      await resvTools.file_check.execute(
+        { teamName: "alpha", path: "src/feature-x.ts" },
+        ctx,
+      ),
+    );
+    expect(check.reserved).toBe(true);
+    expect(check.holders[0].agentId).toBe("worker-1");
+  });
+});

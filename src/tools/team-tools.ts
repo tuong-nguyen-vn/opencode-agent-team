@@ -2,7 +2,7 @@ import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tool } from "@opencode-ai/plugin";
 import type { TeamConfig } from "../types";
-import { TEAM_ROOT, teamDir, exists, readJson, writeJsonAtomic, ensureDir, listJsonFiles } from "../utils";
+import { TEAM_ROOT, teamDir, exists, readJson, writeJsonAtomic, ensureDir, listJsonFiles, withTeamLock } from "../utils";
 import { loadAllTasks } from "../tasks";
 import { readInbox } from "../messages";
 
@@ -19,41 +19,43 @@ export function createTeamTools(directory: string) {
         description: tool.schema.string().describe("Team description"),
       },
       async execute(args) {
-        const dir = teamDir(directory, args.teamName);
-        if (await exists(join(dir, "config.json"))) {
-          return `Error: Team "${args.teamName}" already exists`;
-        }
+        return withTeamLock(directory, args.teamName, async () => {
+          const dir = teamDir(directory, args.teamName);
+          if (await exists(join(dir, "config.json"))) {
+            return `Error: Team "${args.teamName}" already exists`;
+          }
 
-        await ensureDir(join(dir, "tasks"));
-        await ensureDir(join(dir, "inboxes"));
-        await ensureDir(join(dir, "reports"));
+          await ensureDir(join(dir, "tasks"));
+          await ensureDir(join(dir, "inboxes"));
+          await ensureDir(join(dir, "reports"));
 
-        const now = Date.now();
-        const leadId = `team-lead@${args.teamName}`;
+          const now = Date.now();
+          const leadId = `team-lead@${args.teamName}`;
 
-        const config: TeamConfig = {
-          name: args.teamName,
-          description: args.description,
-          createdAt: now,
-          leadAgentId: leadId,
-          members: [
-            {
-              agentId: leadId,
-              name: "team-lead",
-              agentType: "team-lead",
-              model: "unknown",
-              planModeRequired: false,
-              joinedAt: now,
-              cwd: directory,
-              isActive: true,
-            },
-          ],
-        };
+          const config: TeamConfig = {
+            name: args.teamName,
+            description: args.description,
+            createdAt: now,
+            leadAgentId: leadId,
+            members: [
+              {
+                agentId: leadId,
+                name: "team-lead",
+                agentType: "team-lead",
+                model: "unknown",
+                planModeRequired: false,
+                joinedAt: now,
+                cwd: directory,
+                isActive: true,
+              },
+            ],
+          };
 
-        await writeJsonAtomic(join(dir, "config.json"), config);
-        await writeJsonAtomic(join(dir, "inboxes", "team-lead.json"), []);
+          await writeJsonAtomic(join(dir, "config.json"), config);
+          await writeJsonAtomic(join(dir, "inboxes", "team-lead.json"), []);
 
-        return JSON.stringify(config, null, 2);
+          return JSON.stringify(config, null, 2);
+        });
       },
     }),
 
@@ -63,12 +65,14 @@ export function createTeamTools(directory: string) {
         teamName: tool.schema.string().describe("Team name to delete"),
       },
       async execute(args) {
-        const dir = teamDir(directory, args.teamName);
-        if (!(await exists(join(dir, "config.json")))) {
-          return `Error: Team "${args.teamName}" not found`;
-        }
-        await rm(dir, { recursive: true, force: true });
-        return `Team "${args.teamName}" deleted successfully`;
+        return withTeamLock(directory, args.teamName, async () => {
+          const dir = teamDir(directory, args.teamName);
+          if (!(await exists(join(dir, "config.json")))) {
+            return `Error: Team "${args.teamName}" not found`;
+          }
+          await rm(dir, { recursive: true, force: true });
+          return `Team "${args.teamName}" deleted successfully`;
+        });
       },
     }),
 

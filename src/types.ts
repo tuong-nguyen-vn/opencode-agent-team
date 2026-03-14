@@ -42,6 +42,7 @@ export interface Task {
 }
 
 export interface InboxMessage {
+  type: MessageType;
   from: string;
   text: string;
   summary?: string;

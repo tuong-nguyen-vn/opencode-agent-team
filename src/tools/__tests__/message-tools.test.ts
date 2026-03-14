@@ -247,3 +247,100 @@ describe("message_fetch", () => {
     expect(msgs[0].text).toBe("hello");
   });
 });
+
+// ─── Bug fix: message type preserved (A) ────────────────────────────
+describe("message type preservation", () => {
+  test("message_send stores type and fetch returns it", async () => {
+    await createTeam();
+    await msgTools.message_send.execute(
+      {
+        teamName: "alpha",
+        type: "shutdown_request",
+        recipient: "team-lead",
+        content: "shutting down",
+        from: "w1",
+      },
+      ctx,
+    );
+
+    const msgs = parse(
+      await msgTools.message_fetch.execute(
+        { teamName: "alpha", agent: "team-lead" },
+        ctx,
+      ),
+    );
+    expect(msgs[0].type).toBe("shutdown_request");
+  });
+
+  test("broadcast messages have type broadcast", async () => {
+    await createTeam();
+    await msgTools.message_send.execute(
+      {
+        teamName: "alpha",
+        type: "broadcast",
+        content: "announcement",
+        from: "external",
+      },
+      ctx,
+    );
+
+    const msgs = parse(
+      await msgTools.message_fetch.execute(
+        { teamName: "alpha", agent: "team-lead" },
+        ctx,
+      ),
+    );
+    expect(msgs[0].type).toBe("broadcast");
+  });
+
+  test("each message type is preserved correctly", async () => {
+    await createTeam();
+    const types = ["message", "shutdown_request", "shutdown_response", "plan_approval_response"] as const;
+    for (const type of types) {
+      await msgTools.message_send.execute(
+        {
+          teamName: "alpha",
+          type,
+          recipient: "team-lead",
+          content: `${type} content`,
+          from: "w1",
+        },
+        ctx,
+      );
+    }
+
+    const msgs = parse(
+      await msgTools.message_fetch.execute(
+        { teamName: "alpha", agent: "team-lead" },
+        ctx,
+      ),
+    );
+    expect(msgs).toHaveLength(4);
+    for (let i = 0; i < types.length; i++) {
+      expect(msgs[i].type).toBe(types[i]);
+    }
+  });
+});
+
+// ─── Bug fix: message_fetch path traversal (D) ─────────────────────
+describe("message_fetch — path traversal prevention", () => {
+  test("rejects agent name with path traversal", async () => {
+    await createTeam();
+    const result = await msgTools.message_fetch.execute(
+      { teamName: "alpha", agent: "../config" },
+      ctx,
+    );
+    expect(result).toContain("Error");
+    expect(result).toContain("not found");
+  });
+
+  test("rejects unknown agent name", async () => {
+    await createTeam();
+    const result = await msgTools.message_fetch.execute(
+      { teamName: "alpha", agent: "nonexistent-agent" },
+      ctx,
+    );
+    expect(result).toContain("Error");
+    expect(result).toContain("not found");
+  });
+});

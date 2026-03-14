@@ -10,11 +10,11 @@ export async function nextTaskId(tasksDir: string): Promise<string> {
   const counterPath = join(tasksDir, ".counter");
   let counter = 0;
   if (await exists(counterPath)) {
-    const content = await Bun.file(counterPath).text();
-    counter = parseInt(content, 10) || 0;
+    const raw = await Bun.file(counterPath).text();
+    counter = parseInt(raw, 10) || 0;
   }
   counter++;
-  await Bun.write(counterPath, counter.toString());
+  await writeJsonAtomic(counterPath, counter);
   return counter.toString();
 }
 

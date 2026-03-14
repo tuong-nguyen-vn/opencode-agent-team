@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { tool } from "@opencode-ai/plugin";
-import type { TeamConfig, InboxMessage } from "../types";
+import type { TeamConfig, InboxMessage, MessageType } from "../types";
 import { teamDir, exists, readJson, writeJsonAtomic, ensureDir, withTeamLock } from "../utils";
 import { readInbox, appendToInbox } from "../messages";
 
@@ -40,6 +40,7 @@ export function createMessageTools(directory: string) {
         await ensureDir(inboxesDir);
 
         const message: InboxMessage = {
+          type: args.type as MessageType,
           from: sender,
           text: args.content,
           ...(args.summary && { summary: args.summary }),
@@ -103,7 +104,8 @@ export function createMessageTools(directory: string) {
       },
       async execute(args) {
         const dir = teamDir(directory, args.teamName);
-        if (!(await exists(join(dir, "config.json")))) {
+        const configPath = join(dir, "config.json");
+        if (!(await exists(configPath))) {
           return `Error: Team "${args.teamName}" not found`;
         }
 
@@ -112,7 +114,16 @@ export function createMessageTools(directory: string) {
           ? args.agent.split("@")[0]
           : args.agent;
 
-        const inboxPath = join(dir, "inboxes", `${agentName}.json`);
+        // Validate agent is a real team member — prevents path traversal
+        const config = await readJson<TeamConfig>(configPath);
+        const member = config.members.find(
+          (m) => m.name === agentName || m.agentId === args.agent,
+        );
+        if (!member) {
+          return `Error: Agent "${args.agent}" not found in team "${args.teamName}"`;
+        }
+
+        const inboxPath = join(dir, "inboxes", `${member.name}.json`);
 
         if (args.markRead) {
           // markRead is a write operation — must use team lock

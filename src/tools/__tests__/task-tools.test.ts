@@ -394,3 +394,45 @@ describe("task_delete", () => {
     expect(tasks[0].id).toBe("2");
   });
 });
+
+// ─── Bug fix: task_update dependency to non-existent task (B) ───────
+describe("task_update — dependency validation", () => {
+  test("rejects addBlocks with non-existent task ID", async () => {
+    await createTeam();
+    await createTask("alpha", "A");
+
+    const result = await taskTools.task_update.execute(
+      { teamName: "alpha", taskId: "1", addBlocks: '["999"]' },
+      ctx,
+    );
+    expect(result).toContain("Error");
+    expect(result).toContain("999");
+    expect(result).toContain("not found");
+  });
+
+  test("rejects addBlockedBy with non-existent task ID", async () => {
+    await createTeam();
+    await createTask("alpha", "A");
+
+    const result = await taskTools.task_update.execute(
+      { teamName: "alpha", taskId: "1", addBlockedBy: '["888"]' },
+      ctx,
+    );
+    expect(result).toContain("Error");
+    expect(result).toContain("888");
+    expect(result).toContain("not found");
+  });
+
+  test("rejects addBlocks with mix of valid and invalid IDs", async () => {
+    await createTeam();
+    await createTask("alpha", "A");
+    await createTask("alpha", "B");
+
+    const result = await taskTools.task_update.execute(
+      { teamName: "alpha", taskId: "1", addBlocks: '["2","777"]' },
+      ctx,
+    );
+    expect(result).toContain("Error");
+    expect(result).toContain("777");
+  });
+});
